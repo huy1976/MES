@@ -14,6 +14,11 @@
 - [Overview](#-overview)
 - [Key Features](#-key-features)
 - [Architecture](#-architecture)
+  - [Main MES API Architecture](#main-mes-api-architecture)
+  - [Manufacturing Domain Class Diagram](#manufacturing-domain-class-diagram)
+  - [Work Order Confirmation Sequence Diagram](#work-order-confirmation-sequence-diagram)
+  - [Work Order Lifecycle State Diagram](#work-order-lifecycle-state-diagram)
+  - [Diagram Design Reference](#diagram-design-reference)
 - [Technology Stack](#-technology-stack)
 - [Repository Structure](#-repository-structure)
 - [Prerequisites](#-prerequisites)
@@ -102,6 +107,189 @@ The repository currently contains:
 ### Chatbot Service
 
 The chatbot is a separate ASP.NET Core application at `backend/MESChatbot/AIChatbot.Api`. It exposes chat and document-ingestion endpoints and depends on SQL Server, Redis, Qdrant, and an OpenAI-compatible API provider.
+
+### Main MES API Architecture
+
+This diagram focuses on the main MES backend. It shows how the web client communicates with the ASP.NET Core API, how MediatR handlers coordinate domain, persistence and scheduling responsibilities, and how the host integrates authorization, SignalR and background services.
+
+```mermaid
+flowchart LR
+    Client["MES web client"] -->|HTTPS / JWT| API["MES.Api · ASP.NET Core"]
+
+    API --> App["MES.Application · MediatR handlers"]
+    API --> Auth["JWT auth + page permission"]
+    API --> Hubs["SignalR hubs"]
+    API --> Background["Hosted background services"]
+
+    App --> Domain["MES.Domain · aggregates"]
+    App --> Infra["MES.Infrastructure · repositories / EF Core"]
+    App --> Algorithm["MES.Algorithm"]
+
+    Infra --> SQL[("SQL Server · MES")]
+    Algorithm --> Trainer["MES.MLTrainer"]
+```
+
+### Manufacturing Domain Class Diagram
+
+This focused domain model shows the relationships between manufacturing orders, work orders, routing segments, produced items, resource assignments and manufacturing records. The cardinalities and class members reflect the supplied domain-model diagram.
+
+```mermaid
+classDiagram
+    direction LR
+
+    class ManufacturingOrder {
+        +int ManufacturingOrderId
+        +MaterialDefinition MaterialDefinition
+        +OperationsDefinition OperationsDefinition
+        +ICollection~WorkOrder~ WorkOrders
+        +UpdateStatus(status)
+    }
+
+    class OperationsSegment {
+        +string SegmentId
+    }
+
+    class MaterialDefinition {
+        +string ResourceId
+    }
+
+    class WorkOrder {
+        +string WorkOrderId
+        +string SegmentId
+        +decimal ProductionTarget
+        +EStatus WorkOrderStatus
+        +UpdateDate(...)
+        +UpdateStatus(status)
+        +UpdateSomeOrder(...)
+    }
+
+    class EquipmentWorkOrder {
+        +Equipment Equipment
+    }
+
+    class PersonWorkOrder {
+        +Person Person
+    }
+
+    class MaterialWorkOrder {
+        +MaterialDefinition MaterialDefinition
+    }
+
+    class ManufacturingRecord {
+        +string WorkOrderId
+    }
+
+    ManufacturingOrder "1" *-- "0..*" WorkOrder : production orders
+    OperationsSegment "1" --> "0..*" WorkOrder : routing segment
+    MaterialDefinition "1" --> "0..*" WorkOrder : produced item
+
+    WorkOrder "1" *-- "0..*" EquipmentWorkOrder : assigned equipment
+    WorkOrder "1" *-- "0..*" PersonWorkOrder : assigned personnel
+    WorkOrder "1" *-- "0..*" MaterialWorkOrder : material requirements
+    WorkOrder "1" *-- "0..*" ManufacturingRecord : output records
+
+    note for WorkOrder "Focused domain subset; source class properties and SQL foreign keys support these associations."
+```
+
+### Work Order Confirmation Sequence Diagram
+
+This sequence describes the planner's confirmation of scheduled work orders. The command handler loads required resources, builds assignments, updates schedules and statuses, persists work orders, and then updates the affected manufacturing-order summaries. The two save operations and their outcomes are shown explicitly.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Planner as Planner client
+    participant Controller as WorkOrdersController
+    participant Mediator as IMediator
+    participant Handler as ConfirmListWorkOrdersCommandHandler
+    participant Repos as WorkOrder / Equipment / Person / Material / Process repositories
+    participant UoW as UnitOfWork
+    participant DB as SQL Server
+
+    Planner->>Controller: PATCH ConfirmListWorkOrders
+    Controller->>Mediator: RequestAsync(command)
+    Mediator->>Handler: Handle(command)
+    Handler->>Repos: GetByWoIds(workOrderIds)
+    Repos-->>Handler: Work orders
+
+    loop Each scheduled work order
+        Handler->>Repos: Load equipment, people, process segment, materials
+        Repos-->>Handler: Required resources/specs
+        Handler->>Handler: Update schedule and build equipment/person/material assignments
+        Handler->>Handler: Set resources Planned and work order ReadyForProduction
+    end
+
+    Handler->>UoW: SaveEntitiesAsync
+    UoW->>DB: Persist work orders and assignments
+    DB-->>UoW: Save result
+    UoW-->>Handler: Success/failure
+
+    alt First save failed
+        Handler-->>Mediator: false
+        Mediator-->>Controller: false
+        Controller-->>Planner: Unsuccessful result
+    else First save succeeded
+        loop Each affected manufacturing order
+            Handler->>Repos: UpdateDatesById + UpdateStatusById
+        end
+        Handler->>UoW: SaveEntitiesAsync
+        UoW->>DB: Persist manufacturing order summaries
+        DB-->>UoW: Save result
+        UoW-->>Handler: Final result
+        Handler-->>Mediator: bool result
+        Mediator-->>Controller: bool result
+        Controller-->>Planner: Result
+    end
+
+    Note over Handler,Repos: Missing work order, equipment, person, process segment or material raises ResourceNotFoundException.
+```
+
+### Work Order Lifecycle State Diagram
+
+The lifecycle shows the observed production-planning and execution statuses, including scheduling confirmation, production, equipment-breakdown pauses and completion. The diagram describes observed application behavior rather than a fully enforced state machine.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+
+    [*] --> PendingScheduling: AddListWorkOrders / new work order
+    PendingScheduling --> PendingScheduling: SplitWorkOrder (parent and child reset)
+    PendingScheduling --> ReadyForProduction: ConfirmListWorkOrders
+
+    ReadyForProduction --> InProduction: UpdateWorkOrderStatus(InProduction)
+    ReadyForProduction --> Completed: UpdateWorkOrderStatus(Completed)
+
+    InProduction --> Completed: Progress reaches ProductionTarget or UpdateWorkOrderStatus(Completed)
+    InProduction --> Pause: Machine breakdown record
+    Pause --> InProduction: Breakdown handling returns / resumes
+
+    note left of PendingScheduling
+        Initial lifecycle scope uses the observed
+        scheduling status. Creation default is
+        not confirmed here.
+    end note
+
+    note right of ReadyForProduction
+        ConfirmListWorkOrders writes this status
+        after assignments are prepared.
+    end note
+
+    note left of InProduction
+        WorkOrder.WorkOrderStatus uses EStatus.
+        UpdateStatus accepts supplied values
+        without transition validation.
+    end note
+
+    note right of Completed
+        Completion handler releases assigned
+        equipment/personnel and records
+        actual end time.
+    end note
+```
+
+### Diagram Design Reference
+
+Diagram design reference: [diagram-design by Cathryn Lavery](https://github.com/cathrynlavery/diagram-design), an open-source tool for creating and designing technical diagrams.
 
 ---
 
